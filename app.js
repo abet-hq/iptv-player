@@ -34,17 +34,80 @@ let loadResolved = false;
 let currentId = null;
 let playAttempts = 0;
 let filteredChannels = [];
-let renderWindow = {start: 0, end: 0};
 let activeSources = new Set(Object.keys(SOURCES).filter(k => SOURCES[k].enabled));
 let channelRank = new Map();
+let channelReliable = new Map(); // Cache: channelId -> boolean (reliable has good CDN)
 let logoMap = new Map();
+// Multi-window system: each window has its own filter state and filtered channels
+let windowManager = {
+  windows: [], // Array of {id, filterState, filteredChannels, element}
+  nextId: 1,
+  // Create a new window with given filter state (or default all-visible)
+  createWindow: function(initialFilterState = null) {
+    const id = `window-${this.nextId++}`;
+    // Default filter state: show all channels (no filters active)
+    const defaultState = {
+      query: '',
+      country: '',
+      provider: '',
+      showFavsOnly: false,
+      reliableOnly: false,
+      workingOnly: false
+    };
+    const state = initialFilterState ? { ...defaultState, ...initialFilterState } : defaultState;
+    // Initial filtered channels = all channels with no filters
+    const initialChannels = this._applyFiltersToChannels(allChannels, state);
+    const window = {
+      id,
+      filterState: state,
+      filteredChannels: initialChannels,
+      element: null // Will be set when DOM element is created
+    };
+    this.windows.push(window);
+    return window;
+  },
+  // Apply filter state to a channels array
+  _applyFiltersToChannels: function(channels, filterState) {
+    const q = filterState.query.toLowerCase();
+    return channels.filter(c => {
+      // Check active sources
+      if (!activeSources.has(c.source)) return false;
+      // Check favorites only
+      if (filterState.showFavsOnly && !favorites.has(c.id)) return false;
+      // Check country
+      if (filterState.country && c.country !== filterState.country) return false;
+      // Check provider
+      if (filterState.provider && c.provider !== filterState.provider) return false;
+      // Check reliable only
+      if (filterState.reliableOnly && !channelReliable.get(c.id)) return false;
+      if (activeCategoryFilter && !(c.categories || []).includes(activeCategoryFilter)) return false;
+      // Check working only
+      if (filterState.workingOnly && getStatus(c.id) !== 'working') return false;
+      // Check name/search match
+      const nameMatch = nameLowerCache.get(c.id).includes(q) || (c.altNames || []).some(a => a.toLowerCase().includes(q));
+      return nameMatch;
+    });
+  },
+  // Remove a window by ID
+  removeWindow: function(id) {
+    this.windows = this.windows.filter(w => w.id !== id);
+  },
+  // Sync filter state across all windows (when toggles change)
+  syncFilters: function(newFilterState) {
+    this.windows.forEach(window => {
+      window.filterState = { ...window.filterState, ...newFilterState };
+      window.filteredChannels = this._applyFiltersToChannels(allChannels, window.filterState);
+    });
+  }
+};
 let testingQueue = [];
 let isTesting = false;
 let statusSaveTimer = null;
 let remoteDirty = false;
 let remoteTimer = null;
-let refreshLoop = true;
 let simpleMode = false;
+let activeCategoryFilter = null; // set by Quick Categories, applied in _applyFiltersToChannels
+let searchDebounce = null;
 let streamsByChannel = new Map();
 function countryFlag(code) {
   if (!code || code.length !== 2) return '';
@@ -56,11 +119,143 @@ function countryFlag(code) {
   return String.fromCodePoint(base + a - 65, base + b - 65);
 }
 
-const ITEM_HEIGHT = 56;
+const ITEM_HEIGHT = 76;
+const ROW_HEADER_H = 32;
+const TEST_QUEUE_CAP = 1500;
 const BUFFER = 10;
 const GOOD_CDNS = ['cloudfront.net', 'akamaized.net', 'akamaihd.net', 'amagi.tv', 'wurl.tv', 'tubi.video', 'pb-', 'aegis-cloudfront', 'airspace-cdn', 'fastly.net', 'd1m1xk35ma8qfl.cloudfront.net', 'pluto.tv'];
 const BAD_CDNS = ['jmp2.uk', 'messi.damitv.st'];
-const STATUS_TTL = 7 * 24 * 60 * 60 * 1000;
+const STATUS_TTL_WORKING = 7 * 24 * 60 * 60 * 1000;
+const STATUS_TTL_DEAD = 3 * 24 * 60 * 60 * 1000;
+const STATUS_TTL_TESTING = 5 * 60 * 1000; // transient state expires fast
+
+// Category display names mapping (from categories array to human-readable labels)
+const CATEGORY_LABELS = {
+  'Kids': '👶 Kids',
+  'News': '📰 News', 
+  'Sports': '⚽ Sports',
+  'Movies': '🎬 Movies',
+  'Music': '🎵 Music',
+  'Children': '👶 Children',
+  'Entertainment': '🎭 Entertainment',
+  'Documentary': '📖 Documentary',
+  'Family': '\u{1F9F8} Family',
+  'Lifestyle': '🧭 Lifestyle'
+};
+
+// Provider display names mapping
+const PROVIDER_LABELS = {
+  'IPTV-org': 'IPTV-org',
+  'Pluto TV': 'Pluto TV',
+  'Samsung TV Plus': 'Samsung TV Plus',
+  'Amagi': 'Amagi',
+  'Wurl': 'Wurl',
+  'Tubi': 'Tubi',
+  'Bally Sports': 'Bally Sports'
+};
+
+// Group channels by provider for sidebar grouping
+function getProviderGroup(c) {
+  return PROVIDER_LABELS[c.provider] || c.provider || 'Other';
+}
+
+// Get category badges for a channel
+function getCategoryBadges(c) {
+  if (!c.categories || c.categories.length === 0) return [];
+  return c.categories
+    .filter(cat => CATEGORY_LABELS[cat])
+    .map(cat => CATEGORY_LABELS[cat])
+    .slice(0, 3); // Max 3 badges per channel
+}
+
+// Expanded groups state: set of "provider|category" keys that are expanded
+let expandedGroups = new Set();
+
+// Load expanded groups state from localStorage on initialization
+try {
+  const stored = localStorage.getItem('iptv_expanded_groups');
+  if (stored) {
+    expandedGroups = new Set(JSON.parse(stored));
+  }
+} catch (e) {}
+
+// Get category display name for a category key
+function getCategoryDisplay(catKey) {
+  return CATEGORY_LABELS[catKey] || catKey;
+}
+
+// Get all categories for a channel
+function getChannelCategories(c) {
+  if (!c.categories || c.categories.length === 0) return [];
+  return c.categories.filter(cat => CATEGORY_LABELS[cat]);
+}
+
+// Get hierarchical group key for a channel+category
+function getGroupKey(c, category) {
+  if (!c) return `${category}`;
+  return `${c.provider}|${category}`;
+}
+
+// Toggle group expansion (provider or category level)
+function toggleGroup(groupKey) {
+  if (expandedGroups.has(groupKey)) {
+    expandedGroups.delete(groupKey);
+  } else {
+    expandedGroups.add(groupKey);
+  }
+  try {
+    localStorage.setItem('iptv_expanded_groups', JSON.stringify(Array.from(expandedGroups)));
+  } catch (e) {}
+  return !expandedGroups.has(groupKey);
+}
+
+// Build hierarchical grouping of channels by provider and category
+function getGroupedChannels(filteredChannels) {
+  const providerMap = new Map();
+  for (const c of filteredChannels) {
+    const provider = getProviderGroup(c);
+    if (!providerMap.has(provider)) {
+      providerMap.set(provider, []);
+    }
+    providerMap.get(provider).push(c);
+  }
+  const hierarchy = [];
+  const sortedProviders = Array.from(providerMap.keys()).sort();
+  for (const provider of sortedProviders) {
+    const channels = providerMap.get(provider);
+    const categoryMap = new Map();
+    for (const c of channels) {
+      const categories = getChannelCategories(c);
+      const primaryCat = categories.length > 0 ? categories[0] : 'general';
+      if (!categoryMap.has(primaryCat)) {
+        categoryMap.set(primaryCat, []);
+      }
+      categoryMap.get(primaryCat).push(c);
+    }
+    const providerEntry = {
+      provider,
+      channels,
+      categoryMap,
+      expanded: expandedGroups.has(provider),
+      toggle: () => toggleGroup(provider),
+    };
+    const categories = [];
+    const sortedCategories = Array.from(categoryMap.keys()).sort();
+    for (const cat of sortedCategories) {
+      const catChannels = categoryMap.get(cat);
+      categories.push({
+        category: cat,
+        label: getCategoryDisplay(cat),
+        channels: catChannels,
+        expanded: expandedGroups.has(channels[0] ? getGroupKey(channels[0], cat) : provider),
+        toggle: () => toggleGroup(channels[0] ? getGroupKey(channels[0], cat) : provider),
+      });
+    }
+    providerEntry.categories = categories;
+    hierarchy.push(providerEntry);
+  }
+  return hierarchy;
+}
 
 async function load() {
   const cached = loadStatusCache();
@@ -87,17 +282,14 @@ try {
           // just mark as favorite if in KV
         }
       }
-      // Actually, use KV favorites as override: if entry is "working" or present, consider favored
-      // Simpler: just load the Set from KV
+      // Union local favorites with KV favorites so neither side loses toggles
       const kvFavs = new Set(Object.keys(data).filter(k => data[k]));
-      // Prefer KV over local: KV wins
-      favorites = kvFavs;
+      favorites = new Set([...favorites, ...kvFavs]);
     }
   } catch (e) { }
-  // Explicitly uncheck filter toggles to prevent browser restoring checked state
-  document.getElementById('favToggle').checked = false;
-  document.getElementById('reliableToggle').checked = false;
-  document.getElementById('workingToggle').checked = false;
+  await loadRemoteStatus(); // pull shared statuses so devices converge
+  // No longer unconditionally reset user filters on startup
+  // Apply filters with current state
   applyFilters();
   updateStats();
   loadLogos();
@@ -105,7 +297,6 @@ try {
   setupSourceToggles();
 }
 
-const R2_LOGO_URL = 'https://YOUR_ACCOUNT.r2.cloudflarestorage.com/logos.json'; // <-- set this after enabling R2
 
 async function loadLogos() {
   // Lazy logo loading: only load logos.json on demand for visible channels
@@ -119,9 +310,9 @@ async function loadLogos() {
       const res = await fetch('logos.json');
       if (res.ok) {
         const data = await res.json();
-        // Only load first 500 logos to reduce memory
-        const entries = Object.entries(data).slice(0, 500);
-        logoMap = new Map(entries);
+        // Full map: 39k entries is a few MB in memory; the old 500-cap left
+        // 98% of channels without logos
+        logoMap = new Map(Object.entries(data));
         renderVirtualList();
       }
     } catch (e) { /* silent fail */ }
@@ -139,22 +330,59 @@ function updateStats() {
   }
   const total = allChannels.filter(c => (channelRank.get(c.id) ?? 2) < 2).length;
   if (simpleMode) {
-    el.textContent = `● ${w.toLocaleString()} LIVE • ${filteredChannels.length.toLocaleString()} SHOWS`;
+    el.textContent = `✅ ${w.toLocaleString()} LIVE • ${filteredChannels.length.toLocaleString()} SHOWS`;
   } else {
-    el.textContent = `🟢 ${w.toLocaleString()} working • 🔴 ${d.toLocaleString()} dead • ⚪ ${(total - w - d).toLocaleString()} untested • ${total.toLocaleString()} with streams`;
+    const tested = w + d;
+    const pct = total ? Math.round((tested / total) * 100) : 0;
+    el.textContent = `🟢 ${w.toLocaleString()} working • 🔴 ${d.toLocaleString()} dead • ⚪ ${(total - tested).toLocaleString()} untested (${pct}% tested) • ${total.toLocaleString()} streams — tap to test more`;
   }
+}
+
+// Extend the background-test queue by n more best-ranked unknown channels
+function extendTesting(n) {
+  const extra = allChannels
+    .filter(c => getStatus(c.id) === 'unknown' && (channelRank.get(c.id) ?? 2) < 2)
+    .filter(c => !testingQueue.includes(c.id))
+    .sort((a, b) => (channelRank.get(a.id) ?? 2) - (channelRank.get(b.id) ?? 2))
+    .slice(0, n)
+    .map(c => c.id);
+  if (!extra.length) { updateStats(); return; }
+  testingQueue.push(...extra);
+  if (!isTesting) { isTesting = true; processQueue(); }
 }
 
 async function loadAllSources() {
   const enabledSources = Object.entries(SOURCES).filter(([_, s]) => s.enabled);
   const results = await Promise.all(enabledSources.map(([key, s]) => loadSource(s, key)));
 
+  dedupeChannelIds(results);
   allChannels = results.flatMap(r => r.channels);
   allStreams = results.flatMap(r => r.streams);
   blocklist = new Map();
   for (const r of results) {
     if (r.blocklist) {
       for (const [k, v] of r.blocklist) blocklist.set(k, v);
+    }
+  }
+}
+
+// Ensure channel ids are globally unique so channelMap/nameLowerCache/status maps never clobber
+function dedupeChannelIds(results) {
+  const seen = new Map();
+  for (const r of results) {
+    const idMap = new Map();
+    for (const c of r.channels) {
+      let id = (c.id && String(c.id).trim()) ? String(c.id).trim()
+        : ((c.name || 'chan').toLowerCase().replace(/[^a-z0-9]/g, '') + '.' + (c.source || 'src'));
+      if (!id) id = 'chan.' + (c.source || 'src');
+      const n = seen.get(id) || 0;
+      seen.set(id, n + 1);
+      const finalId = n === 0 ? id : `${id}~${n}`;
+      if (finalId !== c.id) idMap.set(c.id, finalId);
+      c.id = finalId;
+    }
+    for (const s of r.streams) {
+      if (idMap.has(s.channelId)) s.channelId = idMap.get(s.channelId);
     }
   }
 }
@@ -196,7 +424,7 @@ function parseM3U(text, sourceId) {
       const attrs = parseExtinf(line);
       const name = attrs.name || 'Unknown Channel';
       const ch = {
-        id: attrs['tvg-id'] || name.replace(/[^a-z0-9]/gi, '').toLowerCase(),
+        id: attrs['tvg-id'] || (name.replace(/[^a-z0-9]/gi, '').toLowerCase() + '.' + sourceId),
         name,
         country: attrs['tvg-country'] || '',
         categories: attrs['group-title'] ? [attrs['group-title']] : [],
@@ -242,15 +470,32 @@ function parseExtinf(line) {
 function buildMaps() {
   channelMap.clear();
   countries.clear();
+  nameLowerCache = new Map(); // New: lowercase name cache for filtering
   allChannels.forEach(c => {
+    nameLowerCache.set(c.id, c.name.toLowerCase());
     channelMap.set(c.id, c);
     if (c.country) countries.add(c.country);
   });
   buildStreamsIndex();
 }
 
+function providerFromName(name) {
+  if (!name) return '';
+  const n = String(name).toLowerCase();
+  if (n.startsWith('bally')) return 'Bally Sports';
+  if (n.startsWith('pluto')) return 'Pluto TV';
+  if (n.startsWith('samsung')) return 'Samsung TV Plus';
+  if (n.startsWith('tubi')) return 'Tubi';
+  if (n.startsWith('xumo')) return 'Xumo';
+  if (n.startsWith('plex')) return 'Plex';
+  if (n.startsWith('roku')) return 'Roku';
+  return '';
+}
+
 function inferProvider(ch) {
   if (ch.provider) return ch.provider;
+  const byName = providerFromName(ch.name);
+  if (byName) return byName;
   const streams = streamsByChannel.get(ch.id) || [];
   for (const s of streams) {
     try {
@@ -275,6 +520,7 @@ function inferProvider(ch) {
 
 function computeRanks() {
   channelRank = new Map();
+  channelReliable = new Map(); // Reset cache
   const byChannel = new Map();
   for (const s of allStreams) {
     if (!s.url || !/^https?:\/\//.test(s.url)) continue;
@@ -288,6 +534,8 @@ function computeRanks() {
     if (streams.length) rank = 1;
     if (streams.some(s => GOOD_CDNS.some(cdn => s.url.includes(cdn)) && !BAD_CDNS.some(bad => s.url.includes(bad)))) rank = 0;
     channelRank.set(c.id, rank);
+    // Cache reliability: has good CDN stream without bad CDNs
+    channelReliable.set(c.id, streams.some(s => GOOD_CDNS.some(cdn => s.url.includes(cdn)) && !BAD_CDNS.some(bad => s.url.includes(bad))));
   });
   allChannels.sort((a, b) => (channelRank.get(a.id) ?? 2) - (channelRank.get(b.id) ?? 2));
 }
@@ -339,41 +587,144 @@ function setupSourceToggles() {
 }
 
 function applyFilters() {
-  const q = document.getElementById('search').value.toLowerCase();
-  const country = document.getElementById('country').value;
-  const provider = document.getElementById('provider').value;
-  const showFavsOnly = document.getElementById('favToggle').checked;
-  const reliableOnly = document.getElementById('reliableToggle').checked;
-  const workingOnly = document.getElementById('workingToggle').checked;
+  // Use the first window's filter state, or create a default if no windows exist
+  if (windowManager.windows.length === 0) {
+    // No windows exist yet - create one and apply filters
+    const window = windowManager.createWindow();
+    // Apply the filter changes from DOM controls to this window
+    applyFiltersToWindow(window.id);
+    return;
+  }
+  // Apply filters to the first window (primary window)
+  applyFiltersToWindow(windowManager.windows[0].id);
+  // Optionally sync other windows - for now, only update primary
+  // Start background testing to classify channel statuses
+  startBackgroundTesting();
+}
 
-  filteredChannels = allChannels.filter(c => {
-    if (!activeSources.has(c.source)) return false;
-    if (showFavsOnly && !favorites.has(c.id)) return false;
-    if (country && c.country !== country) return false;
-    if (provider && c.provider !== provider) return false;
-    if (reliableOnly && !isReliable(c.id)) return false;
-    if (workingOnly && getStatus(c.id) !== 'working') return false;
-    const nameMatch = c.name.toLowerCase().includes(q) || (c.altNames || []).some(a => a.toLowerCase().includes(q));
-    return nameMatch;
+function applyFiltersToWindow(windowId) {
+  const window = windowManager.windows.find(w => w.id === windowId);
+  if (!window) return;
+  
+  // Use this window's filter state (preserving per-window differences)
+  // instead of reading global DOM inputs every time
+  window.filteredChannels = windowManager._applyFiltersToChannels(allChannels, window.filterState);
+  // Keep the module-level array in sync for legacy callers (loadLogos,
+  // processQueue, scroll handler all render via renderVirtualList)
+  if (windowManager.windows[0] && window.id === windowManager.windows[0].id) {
+    filteredChannels = window.filteredChannels;
+  }
+  
+  // Re-render this window
+  renderVirtualListForWindow(window);
+  
+  // Also update stats for this window
+  updateStatsForWindow(window);
+}
+
+// Initialize: create the default window when load() runs (or on first applyFilters)
+windowManager.createWindow();
+
+// Add window button handler
+document.getElementById('newWindowBtn').addEventListener('click', () => {
+  const newWindow = windowManager.createWindow();
+  renderWindowUI();
+  // Auto-focus the search in the new window? For now, just re-apply filters
+  applyFilters();
+});
+
+// Window list renderer
+function renderWindowUI() {
+  const windowCountEl = document.getElementById('windowCount');
+  const windowListEl = document.getElementById('windowList');
+  const filterSyncEl = document.getElementById('filterSync');
+  
+  if (windowManager.windows.length === 0) {
+    windowCountEl.textContent = '0W';
+    windowListEl.innerHTML = '<div style="padding:8px">No windows active</div>';
+    windowManager.windows[0] = windowManager.createWindow(); // ensure at least one
+  }
+  
+  windowCountEl.textContent = `${windowManager.windows.length}W`;
+  // Surface the manager panel automatically once more than one window exists
+  const wmPanel = document.getElementById('windowManager');
+  wmPanel.style.display = windowManager.windows.length > 1 ? 'block' : 'none';
+
+  // Render window thumbnails/items
+  windowListEl.innerHTML = windowManager.windows.map((w, i) => {
+    const isPrimary = i === 0;
+    return `<div style="padding:6px;margin:2px;border:1px solid var(--neon-cyan);border-radius:4px;background:rgba(0,255,255,0.03);cursor:pointer;${isPrimary ? 'border-width:2px;' : ''}" data-window-id="${w.id}">
+      <input type="checkbox" ${isPrimary ? 'checked' : ''} style="margin-right:4px" data-window-sync>
+      <span style="cursor:pointer">${w.id.replace('window-', '')}</span>
+      <button class="win-close" data-close="${w.id}" title="Close window" style="margin-left:4px;padding:1px 4px;font-size:0.65rem;cursor:pointer">\u00d7</button>
+    </div>`;
+  }).join('');
+  
+  // Clean up existing window click handlers to prevent accumulation
+  const prevHandler = document._windowClickHandler;
+  if (prevHandler) {
+    document.querySelectorAll('[data-window-id]').forEach(el => {
+      el.removeEventListener('click', prevHandler);
+    });
+  }
+  
+  // Add click handlers for window items (close button takes priority over promote)
+  const clickHandler = (e) => {
+    const closeBtn = e.target.closest('[data-close]');
+    if (closeBtn) {
+      e.stopPropagation();
+      if (windowManager.windows.length > 1) windowManager.removeWindow(closeBtn.dataset.close);
+      renderWindowUI();
+      applyFilters();
+      return;
+    }
+    const el = e.target.closest('[data-window-id]');
+    if (!el || e.target.matches('input')) return;
+    const winId = el.dataset.windowId;
+    const win = windowManager.windows.find(w => w.id === winId);
+    if (win) {
+      windowManager.windows.splice(windowManager.windows.indexOf(win), 1);
+      windowManager.windows.push(win);
+      renderWindowUI();
+      applyFilters();
+    }
+  };
+  document._windowClickHandler = clickHandler;
+  document.querySelectorAll('[data-window-id]').forEach(el => {
+    el.addEventListener('click', clickHandler);
   });
-  renderWindow = {start: 0, end: 0};
-  renderVirtualList();
+  
+  // Filter sync handler — only syncs when the master checkbox is engaged
+  filterSyncEl.onchange = () => {
+    if (!filterSyncEl.checked) return;
+    windowManager.syncFilters({
+      query: document.getElementById('search').value.toLowerCase(),
+      country: document.getElementById('country').value,
+      provider: document.getElementById('provider').value,
+      showFavsOnly: document.getElementById('favToggle').checked,
+      reliableOnly: document.getElementById('reliableToggle').checked,
+      workingOnly: document.getElementById('workingToggle').checked
+    });
+  };
+  
+  // Collapse/expand handler
+  const collapseBtn = document.getElementById('collapseWindows');
+  collapseBtn.onclick = () => {
+    const wm = document.getElementById('windowManager');
+    wm.style.display = wm.style.display === 'none' ? 'block' : 'none';
+  };
 }
 
-function isReliable(channelId) {
-  const streams = streamsByChannel.get(channelId) || [];
-  return streams.some(s => s.url && /^https?:\/\//.test(s.url) &&
-    !s.url.includes('youtube.com') && !s.url.includes('.mpd') &&
-    GOOD_CDNS.some(cdn => s.url.includes(cdn)) &&
-    !BAD_CDNS.some(bad => s.url.includes(bad)));
-}
+// Initial render
+renderWindowUI();
 
 function getStatus(channelId) {
   const cached = streamStatus.get(channelId);
   if (!cached) return 'unknown';
   const age = Date.now() - cached.time;
-  if (cached.status === 'dead') return age < 3 * 24 * 60 * 60 * 1000 ? 'dead' : 'unknown';
-  if (age < 7 * 24 * 60 * 60 * 1000) return cached.status;
+  if (cached.status === 'testing') return age < STATUS_TTL_TESTING ? 'testing' : 'unknown';
+  if (cached.status === 'dead') return age < STATUS_TTL_DEAD ? 'dead' : 'unknown';
+  if (age < STATUS_TTL_WORKING) return cached.status;
   return 'unknown';
 }
 
@@ -405,7 +756,7 @@ async function flushRemoteStatus() {
   if (!remoteDirty) return;
   remoteDirty = false;
   try {
-    const body = JSON.stringify(Object.fromEntries(streamStatus));
+    const body = JSON.stringify(persistableStatus());
     const res = await fetch(`${PROXY}/api/status`, {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
@@ -420,8 +771,27 @@ function loadStatusCache() {
   catch { return new Map(); }
 }
 
+function persistableStatus() {
+  const out = {};
+  for (const [id, entry] of streamStatus) {
+    if (!entry || entry.status === 'testing') continue; // transient state never persists
+    out[id] = entry;
+  }
+  return out;
+}
+
 function saveStatusCache() {
-  localStorage.setItem('iptv_stream_status', JSON.stringify(Object.fromEntries(streamStatus)));
+  try {
+    localStorage.setItem('iptv_stream_status', JSON.stringify(persistableStatus()));
+  } catch (e) {
+    // Quota exceeded: retry once with the oldest half of entries dropped
+    try {
+      const entries = Array.from(streamStatus.entries()).filter(([, v]) => v && v.status !== 'testing');
+      entries.sort((a, b) => (a[1].time || 0) - (b[1].time || 0));
+      const trimmed = Object.fromEntries(entries.slice(Math.floor(entries.length / 2)));
+      localStorage.setItem('iptv_stream_status', JSON.stringify(trimmed));
+    } catch (_) { /* storage unavailable */ }
+  }
 }
 
 async function testStream(channelId) {
@@ -472,7 +842,10 @@ function startBackgroundTesting() {
   if (isTesting) return;
   isTesting = true;
   testingQueue = allChannels
-    .filter(c => (channelRank.get(c.id) ?? 2) < 2 && getStatus(c.id) === 'unknown')
+    .filter(c => getStatus(c.id) === 'unknown')
+    .filter(c => (channelRank.get(c.id) ?? 2) < 2)
+    .sort((a, b) => (channelRank.get(a.id) ?? 2) - (channelRank.get(b.id) ?? 2))
+    .slice(0, TEST_QUEUE_CAP)
     .map(c => c.id);
   processQueue();
 }
@@ -482,7 +855,7 @@ async function processQueue() {
     const batch = testingQueue.splice(0, 2); // Reduced from 4 to 2 concurrent tests
     await Promise.all(batch.map(id => testStream(id)));
     renderVirtualList();
-    updateStats();
+    updateStatsForWindow(windowManager.windows[0]);
     await new Promise(r => setTimeout(r, 1500)); // Increased delay from 700ms to 1500ms
   }
   isTesting = false;
@@ -540,6 +913,8 @@ function stopPlayback() {
   clearTimeout(loadTimer);
   loadResolved = false;
   const video = document.getElementById('video');
+  video.onerror = null;
+  video.onplaying = null;
   video.pause();
   video.removeAttribute('src');
   video.load();
@@ -610,7 +985,7 @@ function play(url, stream) {
         failPlayback(`HLS error: ${data.details}`);
       }
     });
-    hls.on(Hls.Events.MANIFEST_PARSED, () => { if (playAttempts === 0) setStatus(currentId, 'working'); });
+    hls.on(Hls.Events.MANIFEST_PARSED, () => { if (currentId) setStatus(currentId, 'working'); });
     hls.loadSource(proxied);
     hls.attachMedia(video);
     video.play().catch(() => {});
@@ -624,90 +999,203 @@ function play(url, stream) {
   }, 20000);
 }
 
-function renderVirtualList() {
-  const list = document.getElementById('list');
-  const scrollTop = list.scrollTop;
-  const clientHeight = list.clientHeight;
-  const totalItems = filteredChannels.length;
+// ---------- Unified virtualized grouped-list renderer ----------
+// One renderer replaces the two duplicated legacy functions. It flattens the
+// provider/category hierarchy into rows and virtualizes by pixel offset, so
+// expanding a 27k-channel group can no longer freeze the tab.
+const renderStates = new Map(); // listKey -> last rendered [start,end] signature
 
-  if (totalItems === 0) {
-    list.innerHTML = '<div class="empty">No channels match</div>';
+function el(tag, cls, text) {
+  const e = document.createElement(tag);
+  if (cls) e.className = cls;
+  if (text != null) e.textContent = text;
+  return e;
+}
+
+// Flatten grouped channels into visible rows (headers + expanded channels)
+function buildRows(channels) {
+  const rows = [];
+  for (const pe of getGroupedChannels(channels)) {
+    rows.push({ t: 'p', pe });
+    if (!pe.expanded) continue;
+    for (const ce of pe.categories) {
+      rows.push({ t: 'c', ce });
+      if (!ce.expanded) continue;
+      for (const ch of ce.channels) rows.push({ t: 'ch', ch });
+    }
+  }
+  return rows;
+}
+const rowHeight = r => (r.t === 'ch' ? ITEM_HEIGHT : ROW_HEADER_H);
+
+let groupRerenderQueued = false;
+function scheduleGroupRerender() {
+  if (groupRerenderQueued) return;
+  groupRerenderQueued = true;
+  requestAnimationFrame(() => {
+    groupRerenderQueued = false;
+    renderVirtualList();
+  });
+}
+
+function makeProviderHeader(pe) {
+  const d = el('div', 'provider-group-header');
+  d.style.height = ROW_HEADER_H + 'px';
+  d.appendChild(el('span', 'pg-label', `${pe.expanded ? '\u25BC' : '\u25B6'} ${pe.provider} (${pe.channels.length})`));
+  const btn = el('button', 'pg-toggle', pe.expanded ? '\u2212' : '+');
+  btn.addEventListener('click', ev => { ev.stopPropagation(); pe.toggle(); renderStates.clear(); scheduleGroupRerender(); });
+  d.appendChild(btn);
+  d.addEventListener('click', () => { pe.toggle(); renderStates.clear(); scheduleGroupRerender(); });
+  return d;
+}
+
+function makeCategoryHeader(ce) {
+  const d = el('div', 'category-group-header');
+  d.style.height = ROW_HEADER_H + 'px';
+  d.appendChild(el('span', 'pg-label', `${ce.label} (${ce.channels.length})`));
+  const btn = el('button', 'pg-toggle', ce.expanded ? '\u2212' : '+');
+  btn.addEventListener('click', ev => { ev.stopPropagation(); ce.toggle(); renderStates.clear(); scheduleGroupRerender(); });
+  d.appendChild(btn);
+  d.addEventListener('click', () => { ce.toggle(); renderStates.clear(); scheduleGroupRerender(); });
+  return d;
+}
+
+function makeLogoFallback(c) {
+  return el('span', 'logo logo-fallback', ((c.name || '?')[0] || '?').toUpperCase());
+}
+
+// Rows are built with DOM APIs only — channel names/logos come from public
+// playlists, so innerHTML interpolation here would be an XSS vector.
+function makeChannelRow(c) {
+  const status = getStatus(c.id);
+  const statusClass = status === 'working' ? 'status-ok' : status === 'dead' ? 'status-dead' : status === 'testing' ? 'status-testing' : '';
+  const statusIcon = status === 'working' ? '\uD83D\uDFE2' : status === 'dead' ? '\uD83D\uDD34' : status === 'testing' ? '\uD83D\uDFE1' : '\u26AA';
+
+  const div = el('div', 'channel' + (blocklist.has(c.id) ? ' blocked' : '') + ((channelRank.get(c.id) ?? 2) >= 2 ? ' nostream' : ''));
+  div.style.height = ITEM_HEIGHT + 'px';
+  div.style.minHeight = '0'; // defeat CSS min-heights so virtualization math holds
+
+  const badge = el('span', 'status-badge ' + statusClass, statusIcon);
+  div.appendChild(badge);
+
+  const logoUrl = c.logo || logoMap.get(c.id) || '';
+  let logoNode;
+  if (logoUrl) {
+    const img = document.createElement('img');
+    img.className = 'logo';
+    img.loading = 'lazy';
+    img.referrerPolicy = 'no-referrer';
+    img.alt = c.name || '';
+    img.addEventListener('error', () => img.replaceWith(makeLogoFallback(c)), { once: true });
+    img.src = logoUrl; // assigned last so the error handler is attached first
+    logoNode = img;
+  } else {
+    logoNode = makeLogoFallback(c);
+  }
+  div.appendChild(logoNode);
+
+  const info = el('div', 'channel-info');
+  info.appendChild(el('div', 'name', c.name || '(unnamed)'));
+  const meta = el('div', 'meta');
+  const bits = [];
+  if (!simpleMode && c.provider) bits.push(c.provider);
+  if (!simpleMode && c.country) bits.push((countryFlag(c.country) ? countryFlag(c.country) + ' ' : '') + c.country);
+  if (!simpleMode && (c.categories || []).length) bits.push(c.categories.join(', '));
+  meta.appendChild(el('span', null, bits.join(' \u2022 ') + (blocklist.has(c.id) ? ' \u2022 BLOCKED' : '')));
+  for (const b of getCategoryBadges(c)) meta.appendChild(el('span', 'badge', b));
+  info.appendChild(meta);
+  div.appendChild(info);
+
+  const favBtn = el('button', 'fav-btn' + (favorites.has(c.id) ? ' active' : ''), favorites.has(c.id) ? '\u2605' : '\u2606');
+  favBtn.title = 'Toggle favorite';
+  favBtn.addEventListener('click', ev => {
+    ev.stopPropagation();
+    if (favorites.has(c.id)) favorites.delete(c.id); else favorites.add(c.id);
+    try { localStorage.setItem('iptv_favs', JSON.stringify(Array.from(favorites))); } catch (_) {}
+    scheduleFavoriteFlush();
+    applyFilters();
+  });
+  div.appendChild(favBtn);
+
+  div.addEventListener('click', () => selectChannel(c.id, div));
+  return div;
+}
+
+function renderInto(listEl, channels, key) {
+  if (!listEl) return;
+  if (!channels.length) {
+    listEl.innerHTML = '';
+    listEl.style.position = '';
+    listEl.appendChild(el('div', 'empty', 'No channels match'));
     return;
   }
 
-  const visibleStart = Math.floor(scrollTop / ITEM_HEIGHT);
-  const visibleCount = Math.ceil(clientHeight / ITEM_HEIGHT);
-  const newStart = Math.max(0, visibleStart - BUFFER);
-  const newEnd = Math.min(totalItems, visibleStart + visibleCount + BUFFER);
+  const rows = buildRows(channels);
+  const starts = new Array(rows.length + 1);
+  let total = 0;
+  for (let i = 0; i < rows.length; i++) { starts[i] = total; total += rowHeight(rows[i]); }
+  starts[rows.length] = total;
 
-  if (renderWindow.start === newStart && renderWindow.end === newEnd && list.children.length > 0) return;
-  renderWindow = {start: newStart, end: newEnd};
+  const viewH = listEl.clientHeight || 600;
+  const yStart = Math.max(0, (listEl.scrollTop || 0) - BUFFER * ITEM_HEIGHT);
+  const yEnd = (listEl.scrollTop || 0) + viewH + BUFFER * ITEM_HEIGHT;
 
-  const totalHeight = totalItems * ITEM_HEIGHT;
-  const beforeHeight = newStart * ITEM_HEIGHT;
-  const afterHeight = totalHeight - newEnd * ITEM_HEIGHT;
-
-  list.innerHTML = '';
-  list.style.height = totalHeight + 'px';
-  list.style.position = 'relative';
-
-  if (beforeHeight > 0) {
-    const spacer = document.createElement('div');
-    spacer.className = 'list-placeholder';
-    spacer.style.height = beforeHeight + 'px';
-    list.appendChild(spacer);
+  let s = 0, lo = 0, hi = rows.length - 1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    if (starts[mid + 1] <= yStart) lo = mid + 1; else hi = mid - 1;
   }
+  s = Math.min(lo, rows.length);
+  let e = s;
+  while (e < rows.length && starts[e] < yEnd) e++;
+  e = Math.min(rows.length, Math.max(e, s + 1));
 
-  const fragment = document.createDocumentFragment();
-  for (let i = newStart; i < newEnd; i++) {
-    const c = filteredChannels[i];
-    const isBlocked = blocklist.has(c.id);
-    const reason = blocklist.get(c.id);
-    const isFav = favorites.has(c.id);
-    const status = getStatus(c.id);
-    const statusClass = status === 'working' ? 'status-ok' : status === 'dead' ? 'status-dead' : status === 'testing' ? 'status-testing' : '';
-    const statusIcon = status === 'working' ? '🟢' : status === 'dead' ? '🔴' : status === 'testing' ? '🟡' : '⚪';
+  const sig = s + ':' + e;
+  const st = renderStates.get(key);
+  if (st === sig && listEl.children.length > 0) return;
+  renderStates.set(key, sig);
 
-    const div = document.createElement('div');
-    const rank = channelRank.get(c.id) ?? 2;
-    div.className = 'channel' + (isBlocked ? ' blocked' : '') + (rank === 2 ? ' nostream' : '');
-    div.dataset.id = c.id;
-    div.style.height = ITEM_HEIGHT + 'px';
-    div.style.display = 'flex';
-    div.style.alignItems = 'center';
-    const logoUrl = c.logo || logoMap.get(c.id) || '';
-    const logoHtml = logoUrl
-      ? `<img class="logo" src="${logoUrl}" loading="lazy" onerror="this.style.display='none'">`
-      : `<span class="logo logo-fallback">${(c.name[0] || '?').toUpperCase()}</span>`;
-    
-    const metaParts = simpleMode 
-      ? [c.provider].filter(Boolean)
-      : [c.provider, countryFlag(c.country) + ' ' + c.country, (c.categories || []).join(', ')];
-    
-    div.innerHTML = `<span class="status-badge ${statusClass}">${statusIcon}</span>${logoHtml}<button class="fav-btn" data-id="${c.id}" title="Toggle favorite">${isFav ? '★' : '☆'}</button><div class="channel-info"><div class="name">${c.name}</div><div class="meta">${metaParts.filter(Boolean).join(' • ')}${isBlocked ? ` • BLOCKED` : ''}</div></div>`;
-    div.onclick = (e) => {
-      if (e.target.classList.contains('fav-btn')) {
-        const id = e.target.dataset.id;
-        if (favorites.has(id)) favorites.delete(id); else favorites.add(id);
-        scheduleFavoriteFlush();
-        applyFilters();
-      } else {
-        selectChannel(c.id, div);
-      }
-    };
-    fragment.appendChild(div);
+  // Atomic swap: no intermediate empty state (prevents momentum-scroll clamp-to-top)
+  const beforeSpacer = starts[s] > 0;
+  const afterSpacer = total > starts[e];
+  const nodes = [];
+  if (beforeSpacer) {
+    const before = el('div', 'list-placeholder');
+    before.style.height = starts[s] + 'px';
+    nodes.push(before);
   }
-  list.appendChild(fragment);
-
-  if (afterHeight > 0) {
-    const spacer = document.createElement('div');
-    spacer.className = 'list-placeholder';
-    spacer.style.height = afterHeight + 'px';
-    list.appendChild(spacer);
+  for (let i = s; i < e; i++) {
+    const r = rows[i];
+    if (r.t === 'p') nodes.push(makeProviderHeader(r.pe));
+    else if (r.t === 'c') nodes.push(makeCategoryHeader(r.ce));
+    else nodes.push(makeChannelRow(r.ch));
   }
+  if (afterSpacer) {
+    const after = el('div', 'list-placeholder');
+    after.style.height = (total - starts[e]) + 'px';
+    nodes.push(after);
+  }
+  listEl.replaceChildren(...nodes);
 }
 
-document.getElementById('search').addEventListener('input', () => { clearTimeout(searchDebounce); searchDebounce = setTimeout(applyFilters, 150); });
+function renderVirtualList() {
+  renderInto(document.getElementById('list'), filteredChannels, '__main__');
+}
+
+// Per-window entry point. Windows currently share the main list element until
+// per-window panes exist; the signature map keeps their ranges independent.
+function renderVirtualListForWindow(win) {
+  if (!win) { renderVirtualList(); return; }
+  const listEl = win.element || document.getElementById(`window-list-${win.id}`) || document.getElementById('list');
+  renderInto(listEl, win.filteredChannels, win.id);
+}
+
+function updateStatsForWindow() { updateStats(); }
+
+document.getElementById('search').addEventListener('input', () => {
+  clearTimeout(searchDebounce);
+  searchDebounce = setTimeout(() => { applyFilters(); }, 300);
+});
 document.getElementById('country').addEventListener('change', applyFilters);
 document.getElementById('provider').addEventListener('change', applyFilters);
 document.getElementById('favToggle').addEventListener('change', applyFilters);
@@ -716,7 +1204,33 @@ document.getElementById('workingToggle').addEventListener('change', () => { appl
 document.getElementById('topBtn').addEventListener('click', () => document.getElementById('list').scrollTop = 0);
 document.getElementById('bottomBtn').addEventListener('click', () => { const el = document.getElementById('list'); el.scrollTop = el.scrollHeight; });
 document.getElementById('sidebarToggle').addEventListener('click', () => document.querySelector('main').classList.toggle('collapsed'));
-document.getElementById('list').addEventListener('scroll', renderVirtualList, {passive: true});
+document.getElementById('list').addEventListener('scroll', () => {
+  if (scrollRaf) return;
+  scrollRaf = requestAnimationFrame(() => { scrollRaf = 0; renderVirtualList(); });
+}, {passive: true});
+let scrollRaf = 0;
+
+// Stats bar: tap to keep testing unknown channels
+document.getElementById('stats').addEventListener('click', () => extendTesting(500));
+
+// Window counter: opens/closes the window manager panel (close windows here)
+{
+  const wc = document.getElementById('windowCount');
+  if (wc) {
+    wc.title = 'Manage windows (add/close)';
+    wc.style.cursor = 'pointer';
+    wc.addEventListener('click', () => {
+      const wm = document.getElementById('windowManager');
+      wm.style.display = (wm.style.display === 'block') ? 'none' : 'block';
+      if (wm.style.display === 'block') renderWindowUI();
+    });
+  }
+}
+
+// Mobile: start with the sidebar drawer collapsed so the player is visible
+if (window.matchMedia('(max-width:768px)').matches) {
+  document.querySelector('main').classList.add('collapsed');
+}
 
 // CYBERPUNK UX ENHANCEMENTS
 const simpleToggle = document.getElementById('simpleModeToggle');
@@ -731,27 +1245,59 @@ if (simpleToggle) {
     document.body.classList.toggle('simplified', simpleMode);
     localStorage.setItem('iptv_simple_mode', simpleMode);
     simpleToggle.textContent = simpleMode ? 'Advanced Mode' : 'Simple Mode';
-    setTimeout(applyFilters, 100);
+    applyFilters();
   });
+}
+
+// Theme switcher — registered once at startup; maps onto the custom properties
+// the stylesheet actually consumes (--bg / --neon-cyan / --text-primary), persisted across reloads.
+{
+  const THEMES = {
+    default: { bg: '#0a0a0f', accent: '#00ffff', text: '#e0e0e0' },
+    ocean:   { bg: '#001f3f', accent: '#00bfff', text: '#e0e0e0' },
+    purple:  { bg: '#2d0031', accent: '#ff00ff', text: '#f2e8f7' },
+    forest:  { bg: '#071a07', accent: '#00ff88', text: '#e8f7ee' }
+  };
+  function applyTheme(t) {
+    const root = document.documentElement.style;
+    root.setProperty('--bg', t.bg);
+    root.setProperty('--bg-card', t.bg + 'cc');
+    root.setProperty('--bg-glass', t.bg + '99');
+    root.setProperty('--neon-cyan', t.accent);
+    root.setProperty('--neon-lime', t.accent === '#00ffff' ? '#00ff88' : t.accent);
+    root.setProperty('--border-glow', t.accent + '4d');
+    root.setProperty('--text-primary', t.text);
+  }
+  const themeSelect = document.getElementById('themeSelect');
+  if (themeSelect) {
+    const saved = localStorage.getItem('iptv_theme');
+    if (saved && THEMES[saved]) { themeSelect.value = saved; applyTheme(THEMES[saved]); }
+    themeSelect.addEventListener('change', (e) => {
+      const t = THEMES[e.target.value] || THEMES.default;
+      try { localStorage.setItem('iptv_theme', e.target.value); } catch (_) {}
+      applyTheme(t);
+    });
+  }
 }
 
 // Quick Categories for Simple Mode
 const quickCats = document.getElementById('quickCategories');
 if (quickCats) {
   quickCats.addEventListener('click', () => {
+    // Cycle through real category filters (matches channel categories, not name search)
     const cats = ['Kids', 'News', 'Sports', 'Movies', 'Music', 'Children'];
-    const chosen = prompt('Pick category:\n' + cats.join('\n'), 'Kids');
-    if (chosen) {
-      document.getElementById('search').value = chosen;
-      applyFilters();
-    }
+    const next = cats[(cats.indexOf(activeCategoryFilter) + 1) % (cats.length + 1)] || '';
+    activeCategoryFilter = next;
+    quickCats.textContent = next ? ('\uD83C\uDFAF ' + next) : '\uD83C\uDFAF Quick Categories';
+    applyFilters();
   });
 }
 
 // Mobile bottom nav handlers
 document.getElementById('navFavs')?.addEventListener('click', (e) => {
   e.preventDefault();
-  document.getElementById('favToggle').checked = true;
+  const t = document.getElementById('favToggle');
+  t.checked = !t.checked; // toggle, don't force-on
   applyFilters();
 });
 document.getElementById('navSearch')?.addEventListener('click', (e) => {
@@ -765,15 +1311,7 @@ document.getElementById('navMore')?.addEventListener('click', (e) => {
 });
 
 // Improve error messages for non-technical users
-const originalPlay = selectChannel;
-function selectChannel(id, el) {
-  try {
-    originalPlay(id, el);
-  } catch (e) {
-    updateChannelStatus('Finding another signal...', 'testing');
-    console.error(e);
-  }
-}
+// (error handling added to original selectChannel below)
 
 // Build streams index for performance
 function buildStreamsIndex() {
@@ -794,7 +1332,7 @@ function scheduleFavoriteFlush() {
 
 async function flushFavoriteFavorites() {
   try {
-    const body = JSON.stringify(Array.from(favorites));
+    const body = JSON.stringify(Object.fromEntries(Array.from(favorites).map(id => [id, true])));
     await fetch(`${PROXY}/api/favorites`, {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
@@ -803,7 +1341,6 @@ async function flushFavoriteFavorites() {
   } catch (e) { }
 }
 
-let searchDebounce = null;
 
 function updateChannelStatus(message, type = 'info') {
   const el = document.getElementById('channelStatus');
@@ -811,8 +1348,5 @@ function updateChannelStatus(message, type = 'info') {
   el.textContent = `● ${message.toUpperCase()}`;
   el.style.color = type === 'error' ? '#ff4444' : type === 'testing' ? 'var(--neon-cyan)' : 'var(--neon-lime)';
 }
-
-// Override play error messages
-const originalPlay = window.selectChannel || null;
 
 load();
